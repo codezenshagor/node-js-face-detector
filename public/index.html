@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Secure Face Verification</title>
+    <style>
+        body { 
+            margin: 0; padding: 0; 
+            display: flex; flex-direction: column; 
+            justify-content: center; align-items: center; 
+            height: 100vh; background: #222; font-family: sans-serif; 
+        }
+
+        .camera-container {
+            position: relative;
+            width: 720px;
+            height: 560px;
+            display: none;
+            border: 5px solid #333;
+            border-radius: 10px;
+            overflow: hidden;
+            background: black;
+        }
+
+        video { width: 100%; height: 100%; object-fit: cover; }
+        canvas { position: absolute; top: 0; left: 0; }
+        
+        #message-box { 
+            position: fixed; top: 20px; 
+            color: white; font-size: 24px; font-weight: bold;
+            background: rgba(0,0,0,0.8); padding: 15px 30px; border-radius: 10px; 
+            text-align: center; z-index: 100; display: none;
+        }
+
+        #start-btn {
+            padding: 15px 40px; font-size: 24px; cursor: not-allowed;
+            background: #555; color: #ccc; border: none; border-radius: 5px;
+            box-shadow: 0 4px 15px rgba(0,0,0,0.5); transition: 0.3s;
+        }
+        
+        /* বাটন যখন একটিভ হবে */
+        #start-btn.active {
+            background: #27ae60; color: white; cursor: pointer;
+        }
+        #start-btn.active:hover { background: #2ecc71; transform: scale(1.05); }
+    </style>
+    
+    <script src="face-api.min.js"></script>
+</head>
+<body>
+
+    <div id="message-box">System Loading...</div>
+
+    <button id="start-btn" disabled>⏳ Loading AI Models...</button>
+
+    <div class="camera-container" id="camera-wrapper">
+        <video id="video" autoplay muted playsinline></video>
+    </div>
+
+    <script>
+        const video = document.getElementById('video');
+        const cameraWrapper = document.getElementById('camera-wrapper');
+        const msgBox = document.getElementById('message-box');
+        const btn = document.getElementById('start-btn');
+        
+        let stream = null;
+        let detectionInterval = null;
+
+        const REFERENCE_IMAGE = 'shagor.jpg';
+        // মডেল ইন্টারনেট থেকে লোড হবে (সবচেয়ে নিরাপদ উপায়)
+        const MODEL_URL = 'https://justadudewhohacks.github.io/face-api.js/models';
+        const BLINK_THRESHOLD = 0.25;
+
+        // =================================================
+        // 1. সিস্টেম শুরু (মডেল লোডিং)
+        // =================================================
+        async function loadModels() {
+            try {
+                // চেক করা হচ্ছে স্ক্রিপ্ট লোড হয়েছে কিনা
+                if (typeof faceapi === 'undefined') {
+                    throw new Error("face-api.min.js not found! Check public folder.");
+                }
+
+                console.log("Downloading models...");
+                await Promise.all([
+                    faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+                    faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+                ]);
+
+                console.log("Models Loaded Successfully!");
+                
+                // মডেল লোড হলে বাটন চালু হবে
+                btn.innerText = "📷 Verify Me";
+                btn.disabled = false;
+                btn.classList.add('active');
+                btn.onclick = startVerification; // ইভেন্ট যোগ করা হলো
+
+            } catch (err) {
+                console.error(err);
+                alert("Error: " + err.message);
+                btn.innerText = "❌ Error Loading System";
+            }
+        }
+
+        // পেজ লোড হলে মডেল নামানো শুরু হবে
+        window.onload = loadModels;
+
+
+        // =================================================
+        // 2. ভেরিফিকেশন শুরু (ক্যামেরা অন)
+        // =================================================
+        function startVerification() {
+            btn.style.display = "none";
+            msgBox.style.display = "block";
+            msgBox.innerText = "Opening Camera...";
+            
+            navigator.mediaDevices.getUserMedia({ video: {} })
+                .then(s => {
+                    stream = s;
+                    video.srcObject = stream;
+                    cameraWrapper.style.display = "block";
+                    
+                    video.onloadedmetadata = () => {
+                        video.play();
+                        // ভিডিও প্লে হলে ডিটেকশন শুরু
+                        startFaceDetection();
+                    };
+                })
+                .catch(err => {
+                    alert("Camera blocked! Please allow permission.");
+                    location.reload();
+                });
+        }
+
+
+        // =================================================
+        // 3. ফেস ডিটেকশন এবং ব্লিঙ্ক চেক
+        // =================================================
+        async function startFaceDetection() {
+            msgBox.innerText = "Analyzing Reference Photo...";
+            
+            const labeledFaceDescriptors = await loadReferenceImage();
+            if (!labeledFaceDescriptors) {
+                stopSystem("Error: 'shagor.jpg' not found!", "red");
+                return;
+            }
+
+            const faceMatcher = new faceapi.FaceMatcher(labeledFaceDescriptors, 0.6);
+            msgBox.innerText = "Look at Camera & BLINK Eyes";
+            msgBox.style.color = "yellow";
+
+            const canvas = faceapi.createCanvasFromMedia(video);
+            cameraWrapper.append(canvas);
+            
+            const displaySize = { width: video.videoWidth, height: video.videoHeight };
+            faceapi.matchDimensions(canvas, displaySize);
+
+            let blinkCounter = 0;
+
+            detectionInterval = setInterval(async () => {
+                // এখানে আবার চেক করা হচ্ছে মডেল লোড আছে কিনা
+                if (!faceapi.nets.ssdMobilenetv1.params) return;
+
+                const detections = await faceapi.detectAllFaces(video).withFaceLandmarks().withFaceDescriptors();
+                const resizedDetections = faceapi.resizeResults(detections, displaySize);
+                
+                canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
+
+                if (resizedDetections.length > 0) {
+                    const detection = resizedDetections[0];
+                    const result = faceMatcher.findBestMatch(detection.descriptor);
+                    const box = detection.detection.box;
+
+                    if (result.label === 'Shagor') {
+                        // MATCHED
+                        const drawBox = new faceapi.draw.DrawBox(box, { label: "Match! Now Blink", boxColor: "yellow" });
+                        drawBox.draw(canvas);
+
+                        // Blink Logic
+                        const landmarks = detection.landmarks;
+                        const leftEAR = getEAR(landmarks.getLeftEye());
+                        const rightEAR = getEAR(landmarks.getRightEye());
+                        const avgEAR = (leftEAR + rightEAR) / 2;
+
+                        if (avgEAR < BLINK_THRESHOLD) {
+                            blinkCounter++;
+                        } else {
+                            if (blinkCounter >= 2) {
+                                // SUCCESS
+                                clearInterval(detectionInterval);
+                                msgBox.innerText = "VERIFIED & SAVING... ✅";
+                                msgBox.style.color = "lightgreen";
+                                
+                                const successBox = new faceapi.draw.DrawBox(box, { label: "Verified!", boxColor: "green" });
+                                successBox.draw(canvas);
+
+                                await captureAndSaveImage();
+                            }
+                            blinkCounter = 0;
+                        }
+                    } else {
+                        // UNKNOWN
+                        blinkCounter = 0;
+                        msgBox.innerText = "Unknown Person ❌";
+                        msgBox.style.color = "red";
+                        const drawBox = new faceapi.draw.DrawBox(box, { label: "Unknown", boxColor: "red" });
+                        drawBox.draw(canvas);
+                    }
+                }
+            }, 100);
+        }
+
+        // =================================================
+        // হেল্পার ফাংশন
+        // =================================================
+        async function captureAndSaveImage() {
+            const captureCanvas = document.createElement('canvas');
+            captureCanvas.width = video.videoWidth;
+            captureCanvas.height = video.videoHeight;
+            captureCanvas.getContext('2d').drawImage(video, 0, 0);
+            const dataURL = captureCanvas.toDataURL('image/png');
+
+            try {
+                const response = await fetch('/save-capture', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ image: dataURL, name: 'Shagor' })
+                });
+
+                if (response.ok) {
+                    setTimeout(() => stopSystem("Verification Complete!", "lightgreen"), 1500);
+                }
+            } catch (err) {
+                console.error(err);
+            }
+        }
+
+        function stopSystem(finalMsg, color) {
+            if (stream) stream.getTracks().forEach(track => track.stop());
+            cameraWrapper.style.display = "none";
+            const oldCanvas = cameraWrapper.querySelector('canvas');
+            if(oldCanvas) oldCanvas.remove();
+
+            msgBox.innerText = finalMsg;
+            msgBox.style.color = color;
+            
+            setTimeout(() => {
+                msgBox.style.display = "none";
+                btn.style.display = "block";
+                btn.innerText = "📷 Verify Again";
+            }, 3000);
+        }
+
+        async function loadReferenceImage() {
+            try {
+                const img = await faceapi.fetchImage(REFERENCE_IMAGE);
+                const detection = await faceapi.detectSingleFace(img).withFaceLandmarks().withFaceDescriptor();
+                return detection ? new faceapi.LabeledFaceDescriptors('Shagor', [detection.descriptor]) : null;
+            } catch (e) { return null; }
+        }
+
+        function getEAR(eye) {
+            const A = dist(eye[1], eye[5]);
+            const B = dist(eye[2], eye[4]);
+            const C = dist(eye[0], eye[3]);
+            return (A + B) / (2.0 * C);
+        }
+        function dist(p1, p2) {
+            return Math.sqrt(Math.pow((p1.x - p2.x), 2) + Math.pow((p1.y - p2.y), 2));
+        }
+    </script>
+</body>
+</html>
